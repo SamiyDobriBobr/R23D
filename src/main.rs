@@ -2,9 +2,11 @@ use macroquad::prelude::*;
 
 mod game;
 mod net;
+mod sfx;
 
 use game::*;
 use net::*;
+use sfx::SfxKind;
 
 // ============================ Константы ============================
 
@@ -20,7 +22,7 @@ const ENEMY_BULLET_LIFE: f32 = 4.0;
 const ENEMY_RADIUS: f32 = 0.55;
 const ENEMY_RANGE: f32 = 32.0;
 const WALK_SPEED: f32 = 6.0;
-const JUMP_VEL: f32 = 9.0;
+const JUMP_VEL: f32 = 11.0;
 
 const SKY: Color = Color::new(0.008, 0.01, 0.025, 1.0);
 const ENEMY_BULLET_COLOR: Color = Color::new(1.0, 0.3, 0.45, 1.0);
@@ -254,6 +256,7 @@ struct Game {
     time: f64,
     connect_arg: Option<String>,
     lan_ip: String,
+    sfx: sfx::Sfx,
     msg: String,
     // рендер в текстуру + блум
     scene_rt: RenderTarget,
@@ -313,6 +316,7 @@ impl Game {
             time: 0.0,
             connect_arg,
             lan_ip: local_ip(),
+            sfx: sfx::Sfx::empty(),
             msg: String::new(),
             scene_rt: {
                 let (w, h) = (screen_width().max(1.0) as u32, screen_height().max(1.0) as u32);
@@ -459,6 +463,7 @@ impl Game {
                     // новый игрок подключился
                     if let Some(slot) = join_slot {
                         self.msg = format!("Игрок {} подключился", slot + 1);
+                        self.sfx.play(SfxKind::Join);
                         if !self.pvp_started {
                             self.pvp_started = true;
                             self.start_pvp_match();
@@ -469,6 +474,7 @@ impl Game {
                     // игрок отключился — помечаем слот неактивным
                     if let Some(slot) = lost_slot {
                         self.msg = format!("Игрок {} отключился", slot + 1);
+                        self.sfx.play(SfxKind::Hurt);
                         self.player_disconnected(slot);
                     }
                 } else if welcome {
@@ -652,12 +658,15 @@ impl Game {
             std::process::exit(0);
         }
         if is_key_pressed(KeyCode::Key1) {
+            self.sfx.play(SfxKind::Ui);
             self.phase = Phase::SpMapPick;
         }
         if is_key_pressed(KeyCode::Key2) {
+            self.sfx.play(SfxKind::Ui);
             self.start_host();
         }
         if is_key_pressed(KeyCode::Key3) {
+            self.sfx.play(SfxKind::Ui);
             self.start_client(None);
         }
         // настройки матча: Q/E — раундов до победы, C/V — палитра цветов
@@ -883,6 +892,7 @@ impl Game {
         let ci = self.sp_offers[i];
         (self.cards[ci].apply)(&mut self.players[0]);
         self.players[0].owned.push(self.cards[ci].title);
+        self.sfx.play(SfxKind::Card);
         self.start_wave();
         self.phase = Phase::SpFight;
     }
@@ -1064,6 +1074,7 @@ impl Game {
         }
         self.round_end_timer = 2.5;
         self.phase = Phase::PvpRoundEnd;
+        self.sfx.play(SfxKind::RoundEnd);
     }
 
     fn pvp_start_cards(&mut self, map_idx: usize) {
@@ -1198,6 +1209,7 @@ impl Game {
             (self.cards[ci].apply)(&mut self.players[li]);
             self.players[li].owned.push(self.cards[ci].title);
         }
+        self.sfx.play(SfxKind::Card);
         self.loser_pick = i as i8;
         self.pvp_begin_fight();
     }
@@ -1257,6 +1269,7 @@ impl Game {
         if self.round_end_timer <= 0.0 {
             if self.players.iter().any(|p| p.score >= self.rounds_to_win) {
                 self.phase = Phase::PvpMatchOver;
+                self.sfx.play(SfxKind::RoundEnd);
             } else {
                 // следующую карту и улучшение выбирает проигравший
                 self.map_pick_armed = false;
@@ -1389,6 +1402,7 @@ impl Game {
         self.players[idx].blocking = want_block;
         if block_started && !predict {
             self.trigger_block_cards(idx);
+            self.sfx.play(SfxKind::Block);
         }
 
         // направление желания
@@ -1431,6 +1445,7 @@ impl Game {
         if input.jump && self.players[idx].grounded && !stunned {
             self.players[idx].vel.y = JUMP_VEL * self.players[idx].jump_mult;
             self.players[idx].grounded = false;
+            self.sfx.play(SfxKind::Jump);
         }
 
         // движение по осям X -> Z -> Y
@@ -1544,6 +1559,7 @@ impl Game {
         if empowered {
             self.players[idx].idle_timer = 0.0;
         }
+        self.sfx.play(SfxKind::Shot);
         self.effects.push(Effect {
             pos: eye + base_dir * 0.9,
             t: 0.0,
@@ -1735,6 +1751,7 @@ impl Game {
     }
 
     fn explode(&mut self, pos: Vec3, owner: u8) {
+        self.sfx.play(SfxKind::Explode);
         let (radius, dmg) = if (owner as usize) < self.players.len() {
             let p = &self.players[owner as usize];
             (p.explosive_radius.max(1.5), p.splash_dmg.max(5.0))
@@ -1822,6 +1839,7 @@ impl Game {
                 let dist = to_p.length();
                 if dist < ENEMY_RANGE && dist > 0.5 {
                     self.enemies[i].fire_timer = self.enemies[i].fire_cd;
+                    self.sfx.play(SfxKind::Shot);
                     let dir = to_p / dist;
                     let id = self.next_id();
                     self.bullets.push(Bullet {
@@ -2041,6 +2059,7 @@ impl Game {
                 }
             }
         }
+        self.sfx.play(SfxKind::Hit);
         self.apply_damage(pi, dmg, if owner < 255 { Some(owner as usize) } else { None });
     }
 
@@ -2051,6 +2070,7 @@ impl Game {
             return;
         }
         let mut died = false;
+        self.sfx.play(SfxKind::Hurt);
         {
             let p = &mut self.players[target];
             if !p.alive {
@@ -2135,6 +2155,7 @@ impl Game {
         self.players[idx].hp = 0.0;
         self.players[idx].temp_hp = 0.0;
         self.players[idx].shield_hp = 0.0;
+        self.sfx.play(SfxKind::Death);
         self.effects.push(Effect {
             pos: self.players[idx].pos,
             t: 0.0,
@@ -3447,6 +3468,7 @@ fn window_conf() -> Conf {
 #[macroquad::main(window_conf)]
 async fn main() {
     let mut g = Game::new();
+    g.sfx = sfx::load_all().await;
     if let Some(ip) = g.connect_arg.clone() {
         g.start_client(Some(ip));
     }
