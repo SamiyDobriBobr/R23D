@@ -57,7 +57,7 @@ const float ASPECT = {aspect:.4};
 
 vec3 bright(vec3 c) {{
     float l = dot(c, vec3(0.299, 0.587, 0.114));
-    return c * smoothstep(0.28, 0.62, l);
+    return c * smoothstep(0.5, 0.95, l);
 }}
 
 vec3 ring(vec2 p, float r) {{
@@ -79,10 +79,10 @@ void main() {{
     // экранной 2D-компоновки — переворачиваем по V
     vec2 fuv = vec2(uv.x, 1.0 - uv.y);
     vec3 base = texture2D(Texture, fuv).rgb * color.rgb;
-    vec3 glow = ring(fuv, 0.0035) * 0.65
-              + ring(fuv, 0.009)  * 0.35
-              + ring(fuv, 0.02)   * 0.2;
-    gl_FragColor = vec4(base + glow * 1.9, 1.0);
+    vec3 glow = ring(fuv, 0.003) * 0.35
+              + ring(fuv, 0.008) * 0.18
+              + ring(fuv, 0.018) * 0.08;
+    gl_FragColor = vec4(base + glow * 1.1, 1.0);
 }}
 "#
     )
@@ -200,9 +200,12 @@ struct Game {
     round: u32,
     loser: u8,
     round_end_timer: f32,
-    pvp_offers: [Vec<usize>; 2],
-    pvp_picked: [i8; 2],
-    pick_armed: [bool; 2],
+    /// карты, предлагаемые проигравшему (выбирает только он)
+    loser_offers: Vec<usize>,
+    /// какой из 5 вариантов уже выбрал проигравший (-1 = нет)
+    loser_pick: i8,
+    /// защита от двойного срабатывания выбора карты в фазе выбора арены
+    map_pick_armed: bool,
     was_blocking: [bool; 2],
     pvp_started: bool,
     client_pick: i8,
@@ -257,9 +260,9 @@ impl Game {
             round: 0,
             loser: 0,
             round_end_timer: 0.0,
-            pvp_offers: [Vec::new(), Vec::new()],
-            pvp_picked: [-1, -1],
-            pick_armed: [false, false],
+            loser_offers: Vec::new(),
+            loser_pick: -1,
+            map_pick_armed: false,
             was_blocking: [false, false],
             pvp_started: false,
             client_pick: -1,
@@ -752,13 +755,13 @@ impl Game {
         self.update_auras(dt);
         self.update_effects(dt);
         if self.enemies.is_empty() && self.phase == Phase::SpFight {
-            self.sp_offers = roll_offers(&self.cards, 3);
+            self.sp_offers = roll_offers(&self.cards, 5);
             self.phase = Phase::SpCards;
         }
     }
 
     fn update_sp_cards(&mut self) {
-        for k in 1..=3 {
+        for k in 1..=5 {
             if is_key_pressed(key_code(k)) {
                 self.pick_sp_card(k - 1);
                 return;
@@ -812,18 +815,18 @@ fn key_code(k: usize) -> KeyCode {
     }
 }
 
-/// Прямоугольники карточек выбора карт (центр экрана)
+/// Прямоугольники карточек выбора карт (центр экрана, 5 штук)
 fn card_rects() -> Vec<(f32, f32, f32, f32)> {
     let sw = screen_width();
     let sh = screen_height();
-    let cw = 260.0f32.min(sw / 3.6);
+    let gap = 22.0;
+    let cw = 230.0f32.min((sw - gap * 4.0) / 5.0);
     let ch = 320.0f32;
-    let gap = 36.0;
-    let total = cw * 3.0 + gap * 2.0;
+    let total = cw * 5.0 + gap * 4.0;
     let x0 = (sw - total) * 0.5;
     let y0 = sh * 0.5 - ch * 0.5 + 20.0;
     let mut v = Vec::new();
-    for i in 0..3 {
+    for i in 0..5 {
         v.push((x0 + i as f32 * (cw + gap), y0, cw, ch));
     }
     v
@@ -890,7 +893,7 @@ impl Game {
         self.players = vec![Player::new(Vec3::ZERO, 0.0), Player::new(Vec3::ZERO, 0.0)];
         self.round = 0;
         self.loser = 0;
-        self.pick_armed = [false, false];
+        self.map_pick_armed = false;
         self.was_blocking = [false, false];
         self.bullets.clear();
         self.trails.clear();
@@ -899,8 +902,8 @@ impl Game {
         self.effects.clear();
         self.map_idx = 0;
         self.platforms = self.maps[0].platforms.clone();
-        self.pvp_offers = [Vec::new(), Vec::new()];
-        self.pvp_picked = [-1, -1];
+        self.loser_offers = Vec::new();
+        self.loser_pick = -1;
         // первую карту выбирает хост
         self.phase = Phase::PvpMapPick;
     }
@@ -938,9 +941,9 @@ impl Game {
         self.trails.clear();
         self.entities.clear();
         self.effects.clear();
-        self.pvp_offers = [roll_offers(&self.cards, 3), roll_offers(&self.cards, 3)];
-        self.pvp_picked = [-1, -1];
-        self.pick_armed = [false, false];
+        // 5 карт на выбор — только проигравшему
+        self.loser_offers = roll_offers(&self.cards, 5);
+        self.loser_pick = -1;
         self.phase = Phase::PvpCards;
     }
 
@@ -952,12 +955,12 @@ impl Game {
     // ============================ PvP: хост ============================
 
     fn update_pvp_map_pick_host(&mut self) {
-        // выбор клиента
+        // выбор клиента (карту выбирает проигравший; значения пика 0..maps.len()-1)
         if let Some(net) = self.net.as_ref() {
             if net.input.pick < 0 {
-                self.pick_armed[1] = false;
-            } else if self.loser == 1 && net.input.pick < 6 && !self.pick_armed[1] {
-                self.pick_armed[1] = true;
+                self.map_pick_armed = false;
+            } else if self.loser == 1 && net.input.pick < 6 && !self.map_pick_armed {
+                self.map_pick_armed = true;
                 let m = net.input.pick as usize;
                 self.pvp_start_cards(m);
                 return;
@@ -975,39 +978,53 @@ impl Game {
     }
 
     fn update_pvp_cards_host(&mut self) {
-        // выбор клиента
-        if let Some(net) = self.net.as_ref() {
-            if net.input.pick < 0 {
-                self.pick_armed[1] = false;
-            } else if net.input.pick < 3 && !self.pick_armed[1] {
-                self.pick_armed[1] = true;
-                self.pvp_picked[1] = net.input.pick;
-                self.pvp_check_picks();
-                return;
+        // улучшение выбирает ТОЛЬКО проигравший
+        if self.loser == 0 {
+            // хост — проигравший: клавиши 1–5 или клик
+            for k in 1..=5 {
+                if is_key_pressed(key_code(k)) {
+                    self.apply_loser_pick(k - 1);
+                    return;
+                }
             }
-        }
-        // локальный выбор хоста
-        for k in 1..=3 {
-            if is_key_pressed(key_code(k)) {
-                self.pvp_picked[0] = (k - 1) as i8;
-                self.pvp_check_picks();
-                return;
+            if is_mouse_button_pressed(MouseButton::Left) {
+                let (mx, my) = mouse_position();
+                let rects = card_rects();
+                for (i, r) in rects.iter().enumerate() {
+                    if i < self.loser_offers.len()
+                        && mx >= r.0
+                        && mx <= r.0 + r.2
+                        && my >= r.1
+                        && my <= r.1 + r.3
+                    {
+                        self.apply_loser_pick(i);
+                        return;
+                    }
+                }
+            }
+        } else if let Some(net) = self.net.as_ref() {
+            // клиент — проигравший: пик с Offset +100 (чтобы не спутать со
+            // старым выбором карты арены, пришедшим с задержкой)
+            let pick = net.input.pick;
+            if pick >= 100 && ((pick - 100) as usize) < self.loser_offers.len() {
+                self.apply_loser_pick((pick - 100) as usize);
             }
         }
     }
 
-    fn pvp_check_picks(&mut self) {
-        if self.pvp_picked[0] >= 0 && self.pvp_picked[1] >= 0 {
-            for i in 0..2 {
-                let pi = self.pvp_picked[i] as usize;
-                if pi < self.pvp_offers[i].len() {
-                    let ci = self.pvp_offers[i][pi];
-                    (self.cards[ci].apply)(&mut self.players[i]);
-                    self.players[i].owned.push(self.cards[ci].title);
-                }
-            }
-            self.pvp_begin_fight();
+    /// Проигравший выбрал карту — применяем и начинаем бой
+    fn apply_loser_pick(&mut self, i: usize) {
+        if self.loser_pick >= 0 || i >= self.loser_offers.len() {
+            return;
         }
+        let ci = self.loser_offers[i];
+        let li = self.loser as usize;
+        if li < self.players.len() {
+            (self.cards[ci].apply)(&mut self.players[li]);
+            self.players[li].owned.push(self.cards[ci].title);
+        }
+        self.loser_pick = i as i8;
+        self.pvp_begin_fight();
     }
 
     fn update_pvp_fight_host(&mut self, dt: f32) {
@@ -1045,8 +1062,8 @@ impl Game {
             if self.players[winner].score >= ROUNDS_TO_WIN {
                 self.phase = Phase::PvpMatchOver;
             } else {
-                // следующую карту выбирает проигравший
-                self.pick_armed = [false, false];
+                // следующую карту и улучшение выбирает проигравший
+                self.map_pick_armed = false;
                 self.phase = Phase::PvpMapPick;
             }
         }
@@ -1084,22 +1101,26 @@ impl Game {
                 }
             }
             Phase::PvpCards => {
-                for k in 1..=3 {
-                    if is_key_pressed(key_code(k)) {
-                        self.client_pick = (k - 1) as i8;
+                // улучшение выбирает только проигравший; offset +100 отличает
+                // выбор карт от выбора арены
+                if self.loser == 1 {
+                    for k in 1..=5 {
+                        if is_key_pressed(key_code(k)) {
+                            self.client_pick = 100 + (k - 1) as i8;
+                        }
                     }
-                }
-                if is_mouse_button_pressed(MouseButton::Left) {
-                    let (mx, my) = mouse_position();
-                    let rects = card_rects();
-                    for (i, r) in rects.iter().enumerate() {
-                        if i < self.pvp_offers[1].len()
-                            && mx >= r.0
-                            && mx <= r.0 + r.2
-                            && my >= r.1
-                            && my <= r.1 + r.3
-                        {
-                            self.client_pick = i as i8;
+                    if is_mouse_button_pressed(MouseButton::Left) {
+                        let (mx, my) = mouse_position();
+                        let rects = card_rects();
+                        for (i, r) in rects.iter().enumerate() {
+                            if i < self.loser_offers.len()
+                                && mx >= r.0
+                                && mx <= r.0 + r.2
+                                && my >= r.1
+                                && my <= r.1 + r.3
+                            {
+                                self.client_pick = 100 + i as i8;
+                            }
                         }
                     }
                 }
@@ -1920,7 +1941,6 @@ impl Game {
             self.players[1 - idx].score += 1;
             self.round_end_timer = 2.5;
             self.phase = Phase::PvpRoundEnd;
-            self.pick_armed = [false, false];
         } else if self.role == Role::Single && self.phase == Phase::SpFight {
             self.phase = Phase::SpGameOver;
         }
@@ -2292,16 +2312,11 @@ impl Game {
             b.f32((f.t / f.dur).clamp(0.0, 1.0));
             b.color(f.color);
         }
-        b.u8(self.pvp_offers[0].len() as u8);
-        for &i in self.pvp_offers[0].iter() {
+        b.u8(self.loser_offers.len() as u8);
+        for &i in self.loser_offers.iter() {
             b.u8(i as u8);
         }
-        b.u8(self.pvp_offers[1].len() as u8);
-        for &i in self.pvp_offers[1].iter() {
-            b.u8(i as u8);
-        }
-        b.i8(self.pvp_picked[0]);
-        b.i8(self.pvp_picked[1]);
+        b.i8(self.loser_pick);
         b.finish()
     }
 
@@ -2457,19 +2472,14 @@ impl Game {
                 color,
             });
         }
-        // предложения карт и выбор
+        // предложения карт проигравшего и его выбор
         let no = r.u8();
-        let mut offers0 = Vec::new();
+        let mut offers = Vec::new();
         for _ in 0..no {
-            offers0.push(r.u8() as usize);
+            offers.push(r.u8() as usize);
         }
-        let no1 = r.u8();
-        let mut offers1 = Vec::new();
-        for _ in 0..no1 {
-            offers1.push(r.u8() as usize);
-        }
-        self.pvp_offers = [offers0, offers1];
-        self.pvp_picked = [r.i8(), r.i8()];
+        self.loser_offers = offers;
+        self.loser_pick = r.i8();
     }
 }
 
@@ -2559,7 +2569,7 @@ impl Game {
                     Color::new(0.0, 0.0, 0.0, 0.55),
                 );
                 self.text_center_bold(&format!("РАУНД {} ВЫИГРАЛ: {}", self.round, winner), screen_height() * 0.38, 34, GOLD);
-                self.text_center("Следующую карту выбирает проигравший...", screen_height() * 0.38 + 50.0, 20, WHITE);
+                self.text_center("Следующую карту и улучшение выбирает проигравший...", screen_height() * 0.38 + 50.0, 20, WHITE);
             }
             Phase::PvpMapPick => {
                 let picker = self.role == Role::Host || self.loser == 1;
@@ -3032,27 +3042,34 @@ impl Game {
 
     fn render_pvp_cards(&mut self) {
         let sh = screen_height();
-        self.text_center_bold("ВЫБОР КАРТЫ — клавиши 1–3", sh * 0.14, 32, GOLD);
+        // карты видит и выбирает только проигравший
+        if self.loser != self.local_idx as u8 {
+            self.text_center_bold(
+                &format!("ПРОИГРАВШИЙ (ИГРОК {}) ВЫБИРАЕТ УЛУЧШЕНИЕ...", self.loser + 1),
+                sh * 0.4,
+                30,
+                GOLD,
+            );
+            self.text_center("Победитель ждёт — улучшение получает только проигравший", sh * 0.4 + 44.0, 18, LIGHTGRAY);
+            return;
+        }
+        self.text_center_bold("ВЫ ПРОИГРАЛИ — ВЫБЕРИТЕ УЛУЧШЕНИЕ · клавиши 1–5", sh * 0.1, 28, GOLD);
         let rects = card_rects();
-        let my_idx = self.local_idx;
-        let offers = self.pvp_offers[my_idx].clone();
+        let offers = self.loser_offers.clone();
         for (i, r) in rects.iter().enumerate() {
             if i >= offers.len() {
                 break;
             }
             let c = &self.cards[offers[i]];
-            let picked = self.pvp_picked[my_idx] == i as i8;
+            let picked = self.loser_pick == i as i8;
             self.draw_card(r.0, r.1, r.2, r.3, c.title, c.desc, &format!("[{}]", i + 1), picked);
         }
-        let status = if self.pvp_picked[my_idx] >= 0 {
-            "Вы выбрали карту — ждём соперника..."
+        let status = if self.loser_pick >= 0 {
+            "Карта выбрана — начинаем раунд..."
         } else {
-            "Выберите карту"
+            "Выберите одну из 5 карт"
         };
-        self.text_center(status, sh * 0.86, 20, if self.pvp_picked[my_idx] >= 0 { GREEN } else { WHITE });
-        if self.pvp_picked[1 - my_idx] >= 0 {
-            self.text_center("Соперник уже выбрал", sh * 0.9, 18, LIGHTGRAY);
-        }
+        self.text_center(status, sh * 0.9, 20, if self.loser_pick >= 0 { GREEN } else { WHITE });
     }
 
     fn render_game_over(&mut self) {
