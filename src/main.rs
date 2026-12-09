@@ -266,6 +266,8 @@ struct Game {
     connect_arg: Option<String>,
     lan_ip: String,
     sfx: sfx::Sfx,
+    /// полноэкранный режим (F11)
+    fullscreen: bool,
     msg: String,
     // рендер в текстуру + блум
     scene_rt: RenderTarget,
@@ -282,10 +284,14 @@ impl Game {
             load_ttf_font_from_bytes(include_bytes!("../assets/DejaVuSans.ttf")).unwrap_or_default();
         let font_bold = load_ttf_font_from_bytes(include_bytes!("../assets/DejaVuSans-Bold.ttf"))
             .unwrap_or_default();
-        // аргумент: <ip> или --connect <ip>
+        // аргумент: <ip> или --connect <ip>; --fullscreen — старт в полный экран
         let args: Vec<String> = std::env::args().collect();
+        let start_fullscreen = args.iter().any(|a| a == "--fullscreen" || a == "-f");
         let connect_arg = if args.len() >= 3 && args[1] == "--connect" {
             Some(args[2].clone())
+        } else if start_fullscreen {
+            // первый аргумент, не являющийся флагом (без пути к программе)
+            args[1..].iter().find(|a| *a != "--fullscreen" && *a != "-f").cloned()
         } else {
             args.get(1).cloned()
         };
@@ -326,6 +332,7 @@ impl Game {
             connect_arg,
             lan_ip: local_ip(),
             sfx: sfx::Sfx::empty(),
+            fullscreen: start_fullscreen,
             msg: String::new(),
             scene_rt: {
                 let (w, h) = (screen_width().max(1.0) as u32, screen_height().max(1.0) as u32);
@@ -441,6 +448,12 @@ impl Game {
     fn frame(&mut self, dt: f32) {
         self.time = get_time();
         self.update_grab();
+
+        // F11 — полноэкранный режим в любой момент
+        if is_key_pressed(KeyCode::F11) {
+            self.fullscreen = !self.fullscreen;
+            set_fullscreen(self.fullscreen);
+        }
 
         // --- сеть ---
         if self.net.is_some() {
@@ -3305,7 +3318,7 @@ impl Game {
         if !self.msg.is_empty() {
             self.text_center_bold(&self.msg, y + 140.0, 20, RED);
         }
-        self.text_center("ESC — выход", y + 180.0, 18, LIGHTGRAY);
+        self.text_center("F11 — полный экран · ESC — выход", y + 180.0, 18, LIGHTGRAY);
         self.text_center(
             "WASD — движение · мышь — обзор · ЛКМ — огонь · ПКМ — блок · Space — прыжок · Shift — бег",
             sh - 60.0,
@@ -3524,6 +3537,9 @@ fn window_conf() -> Conf {
 async fn main() {
     let mut g = Game::new();
     g.sfx = sfx::load_all().await;
+    if g.fullscreen {
+        set_fullscreen(true);
+    }
     if let Some(ip) = g.connect_arg.clone() {
         g.start_client(Some(ip));
     }
