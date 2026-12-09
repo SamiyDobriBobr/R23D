@@ -1032,7 +1032,8 @@ impl Game {
         let s = slot as usize;
         while self.players.len() <= s {
             let idx = self.players.len();
-            let mut p = Player::new(Vec3::ZERO, 0.0);
+            // новый игрок — наблюдатель над центром арены (не под землёй!)
+            let mut p = Player::new(self.spectator_pos(), 0.0);
             if idx == s {
                 // только что подключившийся: живой, но пока вне раунда
                 p.alive = false;
@@ -1043,6 +1044,16 @@ impl Game {
             }
             self.players.push(p);
         }
+    }
+
+    /// Точка над центром арены — для наблюдателей до старта раунда
+    fn spectator_pos(&self) -> Vec3 {
+        if let Some(m) = self.maps.get(self.map_idx) {
+            if let Some(ground) = m.platforms.first() {
+                return Vec3::new(ground.pos.x, ground.pos.y + 9.0, ground.pos.z);
+            }
+        }
+        Vec3::new(0.0, 12.0, 0.0)
     }
 
     /// Игрок отключился: слот сохраняется, в раунде он не участвует
@@ -1308,6 +1319,14 @@ impl Game {
     // ============================ PvP: клиент ============================
 
     fn update_pvp_fight_client(&mut self, dt: f32) {
+        // клиент ещё не в снапшоте хоста — нечего симулировать
+        if self.local_idx >= self.players.len() {
+            return;
+        }
+        // мёртвый/наблюдатель не предсказывается: данные придут в снапшоте
+        if !self.players[self.local_idx].alive {
+            return;
+        }
         // клиент предсказывает своё движение локально (плавно, без ожидания хоста);
         // пули, урон и block-карты — авторитетно у хоста
         let input = self.read_local_input();
@@ -2595,7 +2614,12 @@ impl Game {
             self.client_pick = -1;
         }
         self.phase = new_phase;
-        if self.map_idx != map_idx && map_idx < self.maps.len() {
+        // карту перезагружаем при смене карты ИЛИ при несовпадении
+        // количества платформ (клиент мог стартовать с той же map_idx,
+        // но пустой геометрией — иначе арена не загрузится)
+        if map_idx < self.maps.len()
+            && (self.map_idx != map_idx || self.platforms.len() != self.maps[map_idx].platforms.len())
+        {
             self.map_idx = map_idx;
             self.platforms = self.maps[map_idx].platforms.clone();
         }
@@ -2810,11 +2834,22 @@ impl Game {
             self.phase,
             Phase::SpFight | Phase::SpCards | Phase::PvpFight | Phase::PvpRoundEnd | Phase::PvpMapPick | Phase::PvpCards | Phase::PvpMatchOver
         );
-        if world_phase && !self.players.is_empty() {
+        if world_phase && !self.players.is_empty() && self.local_idx < self.players.len() {
             // мир рисуется в render target, затем композит с блумом на экран
             self.render_world();
         } else {
             clear_background(SKY);
+            if world_phase {
+                // клиент ещё не появился в снапшоте хоста — экран ожидания
+                draw_rectangle(
+                    0.0,
+                    0.0,
+                    screen_width(),
+                    screen_height(),
+                    Color::new(0.0, 0.0, 0.0, 0.55),
+                );
+                self.text_center_bold("ПОДКЛЮЧЕНИЕ К МАТЧУ…", screen_height() * 0.45, 36, WHITE);
+            }
         }
         match self.phase {
             Phase::Menu => self.render_menu(),
@@ -3054,7 +3089,8 @@ impl Game {
         draw_line(cx, cy + 5.0, cx, cy + 12.0, 2.0, cc);
         draw_rectangle(cx - 1.5, cy - 1.5, 3.0, 3.0, cc);
 
-        if self.players.is_empty() {
+        if self.players.is_empty() || self.local_idx >= self.players.len() {
+            // ещё не подключены — HUD не рисуем (не показываем чужие данные)
             return;
         }
         let me = &self.players[self.local_idx.min(self.players.len() - 1)];
