@@ -20,13 +20,56 @@ const ENEMY_BULLET_LIFE: f32 = 4.0;
 const ENEMY_RADIUS: f32 = 0.55;
 const ENEMY_RANGE: f32 = 32.0;
 const WALK_SPEED: f32 = 6.0;
-const ROUNDS_TO_WIN: u32 = 3;
 const JUMP_VEL: f32 = 9.0;
 
 const SKY: Color = Color::new(0.008, 0.01, 0.025, 1.0);
 const ENEMY_BULLET_COLOR: Color = Color::new(1.0, 0.3, 0.45, 1.0);
-const P0_COLOR: Color = Color::new(0.3, 0.6, 1.0, 1.0);
-const P1_COLOR: Color = Color::new(1.0, 0.45, 0.3, 1.0);
+
+/// Палитры цветов игроков (до 8 игроков на палитру)
+const COLOR_PALETTES: [(&str, [Color; 8]); 3] = [
+    (
+        "Классика",
+        [
+            Color::new(0.3, 0.6, 1.0, 1.0),   // синий
+            Color::new(1.0, 0.45, 0.3, 1.0),  // оранжевый
+            Color::new(0.35, 0.9, 0.4, 1.0),  // зелёный
+            Color::new(1.0, 0.3, 0.35, 1.0),  // красный
+            Color::new(1.0, 0.85, 0.25, 1.0), // жёлтый
+            Color::new(0.7, 0.4, 1.0, 1.0),   // фиолетовый
+            Color::new(0.3, 0.9, 0.9, 1.0),   // бирюзовый
+            Color::new(1.0, 0.5, 0.8, 1.0),   // розовый
+        ],
+    ),
+    (
+        "Неон",
+        [
+            Color::new(0.1, 0.9, 1.0, 1.0),
+            Color::new(1.0, 0.1, 0.9, 1.0),
+            Color::new(0.55, 1.0, 0.1, 1.0),
+            Color::new(1.0, 0.35, 0.1, 1.0),
+            Color::new(1.0, 1.0, 0.15, 1.0),
+            Color::new(0.6, 0.3, 1.0, 1.0),
+            Color::new(0.1, 1.0, 0.6, 1.0),
+            Color::new(1.0, 0.6, 0.1, 1.0),
+        ],
+    ),
+    (
+        "Пастель",
+        [
+            Color::new(0.55, 0.75, 1.0, 1.0),
+            Color::new(1.0, 0.7, 0.55, 1.0),
+            Color::new(0.6, 0.95, 0.65, 1.0),
+            Color::new(1.0, 0.6, 0.65, 1.0),
+            Color::new(1.0, 0.95, 0.6, 1.0),
+            Color::new(0.8, 0.65, 1.0, 1.0),
+            Color::new(0.6, 0.95, 0.95, 1.0),
+            Color::new(1.0, 0.75, 0.9, 1.0),
+        ],
+    ),
+];
+
+/// Возможные значения «раундов до победы»
+const ROUNDS_OPTIONS: [u32; 4] = [1, 3, 5, 7];
 
 // ============================ Блум (пост-обработка) ============================
 
@@ -95,16 +138,6 @@ struct Trail {
     color: Color,
     dead: bool,
     fade: f32,
-}
-
-fn bullet_color(from: u8) -> Color {
-    if from == 255 {
-        ENEMY_BULLET_COLOR
-    } else if from == 0 {
-        P0_COLOR
-    } else {
-        P1_COLOR
-    }
 }
 
 /// Выпученные шар-глаза с широкими тёмными зрачками, смотрят по `fwd`.
@@ -200,6 +233,10 @@ struct Game {
     round: u32,
     loser: u8,
     round_end_timer: f32,
+    /// раундов до победы в матче (настраивается в меню, хост — авторитет)
+    rounds_to_win: u32,
+    /// индекс палитры цветов игроков
+    palette_idx: usize,
     /// карты, предлагаемые проигравшему (выбирает только он)
     loser_offers: Vec<usize>,
     /// какой из 5 вариантов уже выбрал проигравший (-1 = нет)
@@ -260,6 +297,8 @@ impl Game {
             round: 0,
             loser: 0,
             round_end_timer: 0.0,
+            rounds_to_win: 3,
+            palette_idx: 0,
             loser_offers: Vec::new(),
             loser_pick: -1,
             map_pick_armed: false,
@@ -366,7 +405,7 @@ impl Game {
                 None => self.trails.push(Trail {
                     id: b.id,
                     pts: vec![b.pos],
-                    color: bullet_color(b.from_player),
+                    color: self.bullet_color(b.from_player),
                     dead: false,
                     fade: 0.0,
                 }),
@@ -583,6 +622,27 @@ impl Game {
         }
         if is_key_pressed(KeyCode::Key3) {
             self.start_client(None);
+        }
+        // настройки матча: Q/E — раундов до победы, C/V — палитра цветов
+        if is_key_pressed(KeyCode::Q) {
+            let i = ROUNDS_OPTIONS
+                .iter()
+                .position(|&r| r == self.rounds_to_win)
+                .unwrap_or(1);
+            self.rounds_to_win = ROUNDS_OPTIONS[i.saturating_sub(1)];
+        }
+        if is_key_pressed(KeyCode::E) {
+            let i = ROUNDS_OPTIONS
+                .iter()
+                .position(|&r| r == self.rounds_to_win)
+                .unwrap_or(1);
+            self.rounds_to_win = ROUNDS_OPTIONS[(i + 1) % ROUNDS_OPTIONS.len()];
+        }
+        if is_key_pressed(KeyCode::C) {
+            self.palette_idx = (self.palette_idx + COLOR_PALETTES.len() - 1) % COLOR_PALETTES.len();
+        }
+        if is_key_pressed(KeyCode::V) {
+            self.palette_idx = (self.palette_idx + 1) % COLOR_PALETTES.len();
         }
     }
 
@@ -1059,7 +1119,7 @@ impl Game {
         self.round_end_timer -= dt;
         if self.round_end_timer <= 0.0 {
             let winner = 1 - self.loser as usize;
-            if self.players[winner].score >= ROUNDS_TO_WIN {
+            if self.players[winner].score >= self.rounds_to_win {
                 self.phase = Phase::PvpMatchOver;
             } else {
                 // следующую карту и улучшение выбирает проигравший
@@ -2317,6 +2377,8 @@ impl Game {
             b.u8(i as u8);
         }
         b.i8(self.loser_pick);
+        b.u8(self.rounds_to_win as u8);
+        b.u8(self.palette_idx as u8);
         b.finish()
     }
 
@@ -2480,12 +2542,35 @@ impl Game {
         }
         self.loser_offers = offers;
         self.loser_pick = r.i8();
+        // настройки матча от хоста
+        let rounds = r.u8();
+        if rounds > 0 {
+            self.rounds_to_win = rounds as u32;
+        }
+        let pal = r.u8();
+        if (pal as usize) < COLOR_PALETTES.len() {
+            self.palette_idx = pal as usize;
+        }
     }
 }
 
 // ============================ Рендер ============================
 
 impl Game {
+    /// Цвет игрока по его слоту (палитра выбирается в меню)
+    fn player_color(&self, i: usize) -> Color {
+        COLOR_PALETTES[self.palette_idx % COLOR_PALETTES.len()].1[i % 8]
+    }
+
+    /// Цвет пули: 255 — враг (SP), иначе — цвет игрока-владельца
+    fn bullet_color(&self, from: u8) -> Color {
+        if from == 255 {
+            ENEMY_BULLET_COLOR
+        } else {
+            self.player_color(from as usize)
+        }
+    }
+
     fn text(&self, s: &str, x: f32, y: f32, size: u16, color: Color) {
         draw_text_ex(
             s,
@@ -2621,7 +2706,7 @@ impl Game {
                     continue;
                 }
                 let p = &self.players[i];
-                let color = if i == 0 { P0_COLOR } else { P1_COLOR };
+                let color = self.player_color(i);
                 // тело — шарик (как у врагов)
                 let ball_center = p.pos + Vec3::new(0.0, -0.3, 0.0);
                 let ball_r = 0.6;
@@ -2652,7 +2737,7 @@ impl Game {
 
         // пули + постоянные трассы (история полёта)
         for b in self.bullets.iter() {
-            let c = bullet_color(b.from_player);
+            let c = self.bullet_color(b.from_player);
             draw_sphere(b.pos, b.radius, None, c);
         }
         // трассы: polyline по сохранённым точкам, мёртвые затухают
@@ -2834,7 +2919,7 @@ impl Game {
             self.text("Соперник", obx, oby - 22.0, 15, LIGHTGRAY);
             draw_rectangle(obx - 2.0, oby - 2.0, obw + 4.0, 18.0, Color::new(0.0, 0.0, 0.0, 0.6));
             let ofrac = (op.hp / op.max_hp).clamp(0.0, 1.0);
-            draw_rectangle(obx, oby, obw * ofrac, 14.0, if op.alive { P1_COLOR } else { DARKGRAY });
+            draw_rectangle(obx, oby, obw * ofrac, 14.0, if op.alive { self.player_color(o) } else { DARKGRAY });
         } else if self.role == Role::Single {
             self.text_center_bold(&format!("Волна {}", self.wave), 12.0, 22, WHITE);
             self.text_center(&format!("Врагов: {}", self.enemies.len()), 38.0, 16, LIGHTGRAY);
@@ -2926,6 +3011,15 @@ impl Game {
         let sh = screen_height();
         self.text_center_bold("FPS АРЕНА", sh * 0.16, 56, WHITE);
         self.text_center("платформенный шутер", sh * 0.16 + 64.0, 22, LIGHTGRAY);
+        self.text_center(
+            &format!(
+                "Q/E — раундов до победы: {}    ·    C/V — цвета игроков: {}",
+                self.rounds_to_win, COLOR_PALETTES[self.palette_idx].0
+            ),
+            sh * 0.16 + 100.0,
+            20,
+            GOLD,
+        );
         let y = sh * 0.38;
         self.text_center_bold("1 — Одиночная игра", y, 26, Color::new(0.6, 1.0, 0.6, 1.0));
         self.text_center_bold("2 — Хост (LAN, 2 игрока)", y + 44.0, 26, Color::new(0.6, 1.0, 0.6, 1.0));
@@ -3083,13 +3177,18 @@ impl Game {
     fn render_match_over(&mut self) {
         let sh = screen_height();
         draw_rectangle(0.0, 0.0, screen_width(), sh, Color::new(0.0, 0.0, 0.0, 0.6));
-        let winner = if self.players.get(0).map_or(false, |p| p.score >= ROUNDS_TO_WIN) {
-            "ИГРОК 1 (СИНИЙ)"
-        } else {
-            "ИГРОК 2 (ОРАНЖЕВЫЙ)"
-        };
+        let widx = self
+            .players
+            .iter()
+            .position(|p| p.score >= self.rounds_to_win)
+            .unwrap_or(0);
         self.text_center_bold("МАТЧ ОКОНЧЕН", sh * 0.3, 48, GOLD);
-        self.text_center_bold(&format!("Победил: {}", winner), sh * 0.3 + 64.0, 34, WHITE);
+        self.text_center_bold(
+            &format!("Победил: ИГРОК {}", widx + 1),
+            sh * 0.3 + 64.0,
+            34,
+            self.player_color(widx),
+        );
         let s0 = self.players.first().map_or(0, |p| p.score);
         let s1 = self.players.get(1).map_or(0, |p| p.score);
         self.text_center(&format!("Счёт {} : {}", s0, s1), sh * 0.3 + 116.0, 24, LIGHTGRAY);
