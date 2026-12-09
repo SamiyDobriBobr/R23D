@@ -66,6 +66,9 @@ pub struct Net {
     pub slot: u8,
     pub welcome_rounds: u8,
     pub welcome_palette: u8,
+    // --- хост: что слать в WELCOME (0 раундов = ∞) ---
+    pub host_rounds: u8,
+    pub host_palette: u8,
 }
 
 // ---------- сериализация ----------
@@ -147,6 +150,8 @@ impl Net {
             slot: 0,
             welcome_rounds: 0,
             welcome_palette: 0,
+            host_rounds: 0,
+            host_palette: 0,
         })
     }
 
@@ -174,6 +179,8 @@ impl Net {
             slot: 0,
             welcome_rounds: 0,
             welcome_palette: 0,
+            host_rounds: 0,
+            host_palette: 0,
         };
         if let Some(ip) = direct {
             let addr = format!("{}:{}", ip, PORT);
@@ -237,7 +244,7 @@ impl Net {
                             self.last_recv = now;
                             // уже подключён? — просто продублируем WELCOME
                             if let Some(c) = self.clients.iter().find(|c| c.addr == addr) {
-                                let _ = self.socket.send_to(&[MSG_WELCOME, c.slot], addr);
+                                let _ = self.socket.send_to(&[MSG_WELCOME, c.slot, self.host_rounds, self.host_palette], addr);
                                 continue;
                             }
                             if self.clients.len() + 1 >= MAX_PLAYERS {
@@ -253,7 +260,7 @@ impl Net {
                                 input: NetInput::default(),
                             });
                             self.joined_slot = Some(slot);
-                            let _ = self.socket.send_to(&[MSG_WELCOME, slot], addr);
+                            let _ = self.socket.send_to(&[MSG_WELCOME, slot, self.host_rounds, self.host_palette], addr);
                         }
                         MSG_WELCOME if self.role == Role::Client => {
                             self.last_recv = now;

@@ -70,8 +70,17 @@ const COLOR_PALETTES: [(&str, [Color; 8]); 3] = [
     ),
 ];
 
-/// Возможные значения «раундов до победы»
-const ROUNDS_OPTIONS: [u32; 4] = [1, 3, 5, 7];
+/// Возможные значения «раундов до победы» (u32::MAX = ∞)
+const ROUNDS_OPTIONS: [u32; 6] = [1, 3, 5, 7, 20, u32::MAX];
+
+/// Человекочитаемое число раундов: ∞ вместо u32::MAX
+fn rounds_label(r: u32) -> String {
+    if r == u32::MAX {
+        "∞".to_string()
+    } else {
+        r.to_string()
+    }
+}
 
 // ============================ Блум (пост-обработка) ============================
 
@@ -478,12 +487,10 @@ impl Game {
                         self.player_disconnected(slot);
                     }
                 } else if welcome {
-                    // получили слот и настройки матча от хоста
+                    // получили слот и настройки матча от хоста (0 раундов = ∞)
                     let net = self.net.as_ref().unwrap();
                     self.local_idx = net.slot as usize;
-                    if net.welcome_rounds > 0 {
-                        self.rounds_to_win = net.welcome_rounds as u32;
-                    }
+                    self.rounds_to_win = if net.welcome_rounds == 0 { u32::MAX } else { net.welcome_rounds as u32 };
                     if (net.welcome_palette as usize) < COLOR_PALETTES.len() {
                         self.palette_idx = net.welcome_palette as usize;
                     }
@@ -963,7 +970,10 @@ fn map_pick_rects() -> Vec<(f32, f32, f32, f32)> {
 impl Game {
     fn start_host(&mut self) {
         match Net::host() {
-            Ok(net) => {
+            Ok(mut net) => {
+                // параметры матча уходят новым игрокам в WELCOME (0 = ∞)
+                net.host_rounds = if self.rounds_to_win == u32::MAX { 0 } else { self.rounds_to_win as u8 };
+                net.host_palette = self.palette_idx as u8;
                 self.role = Role::Host;
                 self.net = Some(net);
                 self.local_idx = 0;
@@ -1137,6 +1147,12 @@ impl Game {
     // ============================ PvP: хост ============================
 
     fn update_pvp_map_pick_host(&mut self) {
+        // ESC хоста — завершить матч (актуально для режима ∞)
+        if is_key_pressed(KeyCode::Escape) {
+            self.phase = Phase::PvpMatchOver;
+            self.sfx.play(SfxKind::RoundEnd);
+            return;
+        }
         // карту выбирает проигравший (клиент; значения пика 0..maps.len()-1)
         if self.loser != 0 {
             if let Some(net) = self.net.as_ref() {
@@ -2556,7 +2572,7 @@ impl Game {
             b.u8(i as u8);
         }
         b.i8(self.loser_pick);
-        b.u8(self.rounds_to_win as u8);
+        b.u8(if self.rounds_to_win == u32::MAX { 0 } else { self.rounds_to_win as u8 });
         b.u8(self.palette_idx as u8);
         b.finish()
     }
@@ -2723,11 +2739,9 @@ impl Game {
         }
         self.loser_offers = offers;
         self.loser_pick = r.i8();
-        // настройки матча от хоста
+        // настройки матча от хоста (0 раундов = ∞)
         let rounds = r.u8();
-        if rounds > 0 {
-            self.rounds_to_win = rounds as u32;
-        }
+        self.rounds_to_win = if rounds == 0 { u32::MAX } else { rounds as u32 };
         let pal = r.u8();
         if (pal as usize) < COLOR_PALETTES.len() {
             self.palette_idx = pal as usize;
@@ -3241,7 +3255,8 @@ impl Game {
         self.text_center(
             &format!(
                 "Q/E — раундов до победы: {}    ·    C/V — цвета игроков: {}",
-                self.rounds_to_win, COLOR_PALETTES[self.palette_idx].0
+                rounds_label(self.rounds_to_win),
+                COLOR_PALETTES[self.palette_idx].0
             ),
             sh * 0.16 + 100.0,
             20,
@@ -3415,10 +3430,14 @@ impl Game {
     fn render_match_over(&mut self) {
         let sh = screen_height();
         draw_rectangle(0.0, 0.0, screen_width(), sh, Color::new(0.0, 0.0, 0.0, 0.6));
+        // победитель: первый с максимальным счётом (при ∞ матч может
+        // завершиться досрочно по ESC — победитель всё равно по очкам)
         let widx = self
             .players
             .iter()
-            .position(|p| p.score >= self.rounds_to_win)
+            .enumerate()
+            .max_by_key(|(_, p)| p.score)
+            .map(|(i, _)| i)
             .unwrap_or(0);
         self.text_center_bold("МАТЧ ОКОНЧЕН", sh * 0.3, 48, GOLD);
         self.text_center_bold(
