@@ -1,12 +1,15 @@
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 
 pub const PORT: u16 = 47771;
+/// Максимум игроков в матче (хост занимает слот 0)
+pub const MAX_PLAYERS: usize = 8;
 
 // Типы сообщений
 pub const MSG_DISCOVER: u8 = 0x01;
 pub const MSG_DISCOVER_OK: u8 = 0x02;
 pub const MSG_JOIN: u8 = 0x03;
 pub const MSG_WELCOME: u8 = 0x04;
+pub const MSG_FULL: u8 = 0x05;
 pub const MSG_INPUT: u8 = 0x10;
 pub const MSG_SNAPSHOT: u8 = 0x20;
 pub const MSG_BYE: u8 = 0x30;
@@ -27,6 +30,15 @@ pub struct NetInput {
     pub pick: i8, // -1 = нет выбора
 }
 
+/// Подключённый клиент на хосте
+#[derive(Clone)]
+struct ClientConn {
+    addr: SocketAddr,
+    slot: u8,
+    last_recv: f64,
+    input: NetInput,
+}
+
 pub struct Net {
     pub role: Role,
     socket: UdpSocket,
@@ -37,13 +49,23 @@ pub struct Net {
     join_timer: f64,
     /// Последний полученный снапшот (клиент)
     pub snapshot: Vec<u8>,
-    /// Последний полученный ввод (хост)
-    pub input: NetInput,
+    // --- хост: список клиентов ---
+    clients: Vec<ClientConn>,
+    next_slot: u8,
     // события текущего poll-а
     pub got_discover_ok: bool,
     pub got_welcome: bool,
-    pub got_join: bool,
     pub got_bye: bool,
+    /// игрок подключился (слот) — событие хоста
+    pub joined_slot: Option<u8>,
+    /// игрок отключился/потерян (слот) — событие хоста
+    pub lost_slot: Option<u8>,
+    /// хост отклонил подключение (полон) — событие клиента
+    pub got_full: bool,
+    // --- клиент: данные из WELCOME ---
+    pub slot: u8,
+    pub welcome_rounds: u8,
+    pub welcome_palette: u8,
 }
 
 // ---------- сериализация ----------
@@ -113,11 +135,18 @@ impl Net {
             discover_timer: 0.0,
             join_timer: 0.0,
             snapshot: Vec::new(),
-            input: NetInput::default(),
+            clients: Vec::new(),
+            // слот 0 всегда у хоста
+            next_slot: 1,
             got_discover_ok: false,
             got_welcome: false,
-            got_join: false,
             got_bye: false,
+            joined_slot: None,
+            lost_slot: None,
+            got_full: false,
+            slot: 0,
+            welcome_rounds: 0,
+            welcome_palette: 0,
         })
     }
 
@@ -134,11 +163,17 @@ impl Net {
             discover_timer: 0.0,
             join_timer: 0.0,
             snapshot: Vec::new(),
-            input: NetInput::default(),
+            clients: Vec::new(),
+            next_slot: 0,
             got_discover_ok: false,
             got_welcome: false,
-            got_join: false,
             got_bye: false,
+            joined_slot: None,
+            lost_slot: None,
+            got_full: false,
+            slot: 0,
+            welcome_rounds: 0,
+            welcome_palette: 0,
         };
         if let Some(ip) = direct {
             let addr = format!("{}:{}", ip, PORT);
@@ -155,12 +190,31 @@ impl Net {
         Ok(net)
     }
 
+    // --- доступ к клиентам (хост) ---
+
+    /// Ввод клиента по слоту
+    pub fn client_input(&self, slot: u8) -> Option<&NetInput> {
+        self.clients.iter().find(|c| c.slot == slot).map(|c| &c.input)
+    }
+
+    /// Подключён ли клиент с таким слотом
+    pub fn has_client(&self, slot: u8) -> bool {
+        self.clients.iter().any(|c| c.slot == slot)
+    }
+
+    /// Количество подключённых клиентов (без хоста)
+    pub fn client_count(&self) -> usize {
+        self.clients.len()
+    }
+
     /// Обработка всех входящих пакетов (неблокирующий recv).
     pub fn poll(&mut self, now: f64) {
         self.got_discover_ok = false;
         self.got_welcome = false;
-        self.got_join = false;
         self.got_bye = false;
+        self.joined_slot = None;
+        self.lost_slot = None;
+        self.got_full = false;
         let mut buf = [0u8; 8192];
         loop {
             match self.socket.recv_from(&mut buf) {
@@ -169,7 +223,6 @@ impl Net {
                         continue;
                     }
                     let t = buf[0];
-                    self.last_recv = now;
                     match t {
                         MSG_DISCOVER if self.role == Role::Host => {
                             let _ = self.socket.send_to(&[MSG_DISCOVER_OK], addr);
@@ -181,38 +234,89 @@ impl Net {
                             self.got_discover_ok = true;
                         }
                         MSG_JOIN if self.role == Role::Host => {
-                            self.peer = Some(addr);
-                            self.connected = true;
-                            let _ = self.socket.send_to(&[MSG_WELCOME], addr);
-                            self.got_join = true;
+                            self.last_recv = now;
+                            // уже подключён? — просто продублируем WELCOME
+                            if let Some(c) = self.clients.iter().find(|c| c.addr == addr) {
+                                let _ = self.socket.send_to(&[MSG_WELCOME, c.slot], addr);
+                                continue;
+                            }
+                            if self.clients.len() + 1 >= MAX_PLAYERS {
+                                let _ = self.socket.send_to(&[MSG_FULL], addr);
+                                continue;
+                            }
+                            let slot = self.next_slot;
+                            self.next_slot += 1;
+                            self.clients.push(ClientConn {
+                                addr,
+                                slot,
+                                last_recv: now,
+                                input: NetInput::default(),
+                            });
+                            self.joined_slot = Some(slot);
+                            let _ = self.socket.send_to(&[MSG_WELCOME, slot], addr);
                         }
                         MSG_WELCOME if self.role == Role::Client => {
+                            self.last_recv = now;
                             self.connected = true;
+                            self.slot = if n >= 2 { buf[1] } else { 1 };
+                            self.welcome_rounds = if n >= 3 { buf[2] } else { 0 };
+                            self.welcome_palette = if n >= 4 { buf[3] } else { 0 };
                             self.got_welcome = true;
+                        }
+                        MSG_FULL if self.role == Role::Client => {
+                            self.got_full = true;
                         }
                         MSG_INPUT if self.role == Role::Host && n >= 14 => {
                             let mut r = Reader { b: &buf, i: 1 };
-                            self.input = NetInput {
+                            let ni = NetInput {
                                 keys: r.u32(),
                                 yaw: r.f32(),
                                 pitch: r.f32(),
                                 pick: r.i8(),
                             };
+                            if let Some(c) = self.clients.iter_mut().find(|c| c.addr == addr) {
+                                c.input = ni;
+                                c.last_recv = now;
+                            }
                         }
                         MSG_SNAPSHOT if self.role == Role::Client => {
+                            self.last_recv = now;
                             self.snapshot.clear();
                             self.snapshot.extend_from_slice(&buf[..n]);
                         }
                         MSG_BYE => {
-                            self.connected = false;
-                            self.peer = None;
-                            self.got_bye = true;
+                            self.last_recv = now;
+                            if self.role == Role::Host {
+                                if let Some(pos) =
+                                    self.clients.iter().position(|c| c.addr == addr)
+                                {
+                                    self.lost_slot = Some(self.clients[pos].slot);
+                                    self.clients.remove(pos);
+                                }
+                            } else {
+                                self.connected = false;
+                                self.peer = None;
+                                self.got_bye = true;
+                            }
                         }
                         _ => {}
                     }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
+            }
+        }
+        // таймауты клиентов (хост): 5 секунд без пакетов — считаем отключёнными
+        if self.role == Role::Host {
+            let mut lost: Vec<usize> = Vec::new();
+            for (i, c) in self.clients.iter().enumerate() {
+                if now - c.last_recv > 5.0 {
+                    lost.push(i);
+                }
+            }
+            for i in lost {
+                self.lost_slot = Some(self.clients[i].slot);
+                self.clients.remove(i);
             }
         }
     }
@@ -249,14 +353,24 @@ impl Net {
         }
     }
 
+    /// Хост: разослать снапшот всем клиентам
     pub fn send_snapshot(&self, buf: &[u8]) {
-        if let Some(addr) = self.peer {
+        if self.role == Role::Host {
+            for c in self.clients.iter() {
+                let _ = self.socket.send_to(buf, c.addr);
+            }
+        } else if let Some(addr) = self.peer {
             let _ = self.socket.send_to(buf, addr);
         }
     }
 
     pub fn send_bye(&mut self) {
-        if let Some(addr) = self.peer {
+        if self.role == Role::Host {
+            for c in self.clients.iter() {
+                let _ = self.socket.send_to(&[MSG_BYE], c.addr);
+            }
+            self.clients.clear();
+        } else if let Some(addr) = self.peer {
             let _ = self.socket.send_to(&[MSG_BYE], addr);
         }
         self.connected = false;

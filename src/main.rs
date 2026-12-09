@@ -243,7 +243,7 @@ struct Game {
     loser_pick: i8,
     /// защита от двойного срабатывания выбора карты в фазе выбора арены
     map_pick_armed: bool,
-    was_blocking: [bool; 2],
+    was_blocking: [bool; MAX_PLAYERS],
     pvp_started: bool,
     client_pick: i8,
     paused: bool,
@@ -302,7 +302,7 @@ impl Game {
             loser_offers: Vec::new(),
             loser_pick: -1,
             map_pick_armed: false,
-            was_blocking: [false, false],
+            was_blocking: [false; MAX_PLAYERS],
             pvp_started: false,
             client_pick: -1,
             paused: false,
@@ -433,24 +433,61 @@ impl Game {
         if self.net.is_some() {
             self.net.as_mut().unwrap().poll(self.time);
             let bye;
-            let join;
+            let join_slot;
+            let lost_slot;
+            let full;
+            let welcome;
             {
                 let net = self.net.as_ref().unwrap();
-                bye = net.got_bye || net.disconnected_timeout(self.time, 5.0);
-                join = net.got_join;
+                bye = if self.role == Role::Host {
+                    false
+                } else {
+                    net.got_bye || net.disconnected_timeout(self.time, 5.0)
+                };
+                join_slot = net.joined_slot;
+                lost_slot = net.lost_slot;
+                full = net.got_full;
+                welcome = net.got_welcome;
             }
             if bye {
-                self.msg = if self.role == Role::Host {
-                    "Соперник отключился".to_string()
-                } else {
-                    "Соединение с хостом потеряно".to_string()
-                };
+                self.msg = "Соединение с хостом потеряно".to_string();
                 self.close_net();
+                self.net = None;
                 self.phase = Phase::Disconnected;
             } else {
-                if join && self.role == Role::Host {
-                    self.pvp_started = true;
-                    self.start_pvp_match();
+                if self.role == Role::Host {
+                    // новый игрок подключился
+                    if let Some(slot) = join_slot {
+                        self.msg = format!("Игрок {} подключился", slot + 1);
+                        if !self.pvp_started {
+                            self.pvp_started = true;
+                            self.start_pvp_match();
+                        } else {
+                            self.join_player(slot);
+                        }
+                    }
+                    // игрок отключился — помечаем слот неактивным
+                    if let Some(slot) = lost_slot {
+                        self.msg = format!("Игрок {} отключился", slot + 1);
+                        self.player_disconnected(slot);
+                    }
+                } else if welcome {
+                    // получили слот и настройки матча от хоста
+                    let net = self.net.as_ref().unwrap();
+                    self.local_idx = net.slot as usize;
+                    if net.welcome_rounds > 0 {
+                        self.rounds_to_win = net.welcome_rounds as u32;
+                    }
+                    if (net.welcome_palette as usize) < COLOR_PALETTES.len() {
+                        self.palette_idx = net.welcome_palette as usize;
+                    }
+                } else if full {
+                    self.msg = "Сервер заполнен (макс. 8 игроков)".to_string();
+                    self.close_net();
+                    self.net = None;
+                    self.role = Role::Single;
+                    self.local_idx = 0;
+                    self.phase = Phase::Menu;
                 }
                 if self.role == Role::Client && !self.net.as_ref().unwrap().connected {
                     self.net.as_mut().unwrap().client_maintain(self.time);
@@ -950,11 +987,12 @@ impl Game {
     }
 
     fn start_pvp_match(&mut self) {
-        self.players = vec![Player::new(Vec3::ZERO, 0.0), Player::new(Vec3::ZERO, 0.0)];
+        // слот 0 — хост; остальные добавляются по мере подключения
+        self.players = vec![Player::new(Vec3::ZERO, 0.0)];
         self.round = 0;
         self.loser = 0;
         self.map_pick_armed = false;
-        self.was_blocking = [false, false];
+        self.was_blocking = [false; MAX_PLAYERS];
         self.bullets.clear();
         self.trails.clear();
         self.enemies.clear();
@@ -968,13 +1006,86 @@ impl Game {
         self.phase = Phase::PvpMapPick;
     }
 
+    /// Игрок подключился посреди матча — занимает слот,
+    /// включается в бой со следующего раунда
+    fn join_player(&mut self, slot: u8) {
+        let s = slot as usize;
+        while self.players.len() <= s {
+            let idx = self.players.len();
+            let mut p = Player::new(Vec3::ZERO, 0.0);
+            if idx == s {
+                // только что подключившийся: живой, но пока вне раунда
+                p.alive = false;
+            } else {
+                // незанятый слот между ними (теоретически невозможен)
+                p.inactive = true;
+                p.alive = false;
+            }
+            self.players.push(p);
+        }
+    }
+
+    /// Игрок отключился: слот сохраняется, в раунде он не участвует
+    fn player_disconnected(&mut self, slot: u8) {
+        let s = slot as usize;
+        if s >= self.players.len() {
+            return;
+        }
+        self.players[s].inactive = true;
+        self.players[s].alive = false;
+        if self.phase == Phase::PvpFight && self.active_alive_count() <= 1 {
+            self.finish_ffa_round(slot);
+            return;
+        }
+        // если отключился проигравший (выбирает карту/арену) —
+        // хост выбирает автоматически, чтобы матч не завис
+        if self.loser as usize == s {
+            match self.phase {
+                Phase::PvpMapPick => self.pvp_start_cards(0),
+                Phase::PvpCards if !self.loser_offers.is_empty() => self.apply_loser_pick(0),
+                _ => {}
+            }
+        }
+    }
+
+    /// Сколько игроков активно и живы в текущем раунде
+    fn active_alive_count(&self) -> usize {
+        self.players.iter().filter(|p| p.alive && !p.inactive).count()
+    }
+
+    /// Раунд завершён: `loser` — последний выбывший, выживший получает очко
+    fn finish_ffa_round(&mut self, loser: u8) {
+        self.loser = loser;
+        for i in 0..self.players.len() {
+            if i as u8 != loser && self.players[i].alive && !self.players[i].inactive {
+                self.players[i].score += 1;
+                break;
+            }
+        }
+        self.round_end_timer = 2.5;
+        self.phase = Phase::PvpRoundEnd;
+    }
+
     fn pvp_start_cards(&mut self, map_idx: usize) {
         self.map_idx = map_idx.min(self.maps.len() - 1);
         self.platforms = self.maps[self.map_idx].platforms.clone();
         self.round += 1;
-        for i in 0..2 {
-            let (sp, yaw) = self.maps[self.map_idx].spawns[i];
+        let total = self.players.len();
+        for i in 0..total {
+            // слот без подключения — вне раунда
+            let connected = i == 0
+                || self
+                    .net
+                    .as_ref()
+                    .map_or(false, |n| n.has_client(i as u8));
+            if !connected {
+                self.players[i].inactive = true;
+                self.players[i].alive = false;
+                continue;
+            }
             let p = &mut self.players[i];
+            let (sp, yaw) = self.maps[self.map_idx].spawn_for(i, total);
+            p.inactive = false;
             p.pos = sp;
             p.yaw = yaw;
             p.pitch = 0.0;
@@ -1008,22 +1119,24 @@ impl Game {
     }
 
     fn pvp_begin_fight(&mut self) {
-        self.was_blocking = [false, false];
+        self.was_blocking = [false; MAX_PLAYERS];
         self.phase = Phase::PvpFight;
     }
 
     // ============================ PvP: хост ============================
 
     fn update_pvp_map_pick_host(&mut self) {
-        // выбор клиента (карту выбирает проигравший; значения пика 0..maps.len()-1)
-        if let Some(net) = self.net.as_ref() {
-            if net.input.pick < 0 {
-                self.map_pick_armed = false;
-            } else if self.loser == 1 && net.input.pick < 6 && !self.map_pick_armed {
-                self.map_pick_armed = true;
-                let m = net.input.pick as usize;
-                self.pvp_start_cards(m);
-                return;
+        // карту выбирает проигравший (клиент; значения пика 0..maps.len()-1)
+        if self.loser != 0 {
+            if let Some(net) = self.net.as_ref() {
+                if let Some(ni) = net.client_input(self.loser) {
+                    if ni.pick >= 0 && (ni.pick as usize) < self.maps.len() && !self.map_pick_armed
+                    {
+                        self.map_pick_armed = true;
+                        self.pvp_start_cards(ni.pick as usize);
+                        return;
+                    }
+                }
             }
         }
         // локальный выбор хоста (первая карта или когда он проигравший)
@@ -1063,11 +1176,13 @@ impl Game {
                 }
             }
         } else if let Some(net) = self.net.as_ref() {
-            // клиент — проигравший: пик с Offset +100 (чтобы не спутать со
-            // старым выбором карты арены, пришедшим с задержкой)
-            let pick = net.input.pick;
-            if pick >= 100 && ((pick - 100) as usize) < self.loser_offers.len() {
-                self.apply_loser_pick((pick - 100) as usize);
+            // клиент — проигравший: пик с offset +100 (чтобы не спутать
+            // со старым выбором карты арены, пришедшим с задержкой)
+            if let Some(ni) = net.client_input(self.loser) {
+                let pick = ni.pick;
+                if pick >= 100 && ((pick - 100) as usize) < self.loser_offers.len() {
+                    self.apply_loser_pick((pick - 100) as usize);
+                }
             }
         }
     }
@@ -1088,29 +1203,51 @@ impl Game {
     }
 
     fn update_pvp_fight_host(&mut self, dt: f32) {
-        let input0 = self.read_local_input();
-        let mut input1 = Input::default();
-        if let Some(net) = self.net.as_ref() {
-            input1 = Input::from_bits(net.input.keys);
-            input1.yaw = net.input.yaw;
-            input1.pitch = net.input.pitch;
+        let n = self.players.len().max(1);
+        let mut inputs = vec![Input::default(); n];
+        inputs[0] = self.read_local_input();
+        // ввод всех клиентов (копия, чтобы отпустить заимствование net)
+        let net_inputs: Vec<(u8, NetInput)> = if let Some(net) = self.net.as_ref() {
+            (0..MAX_PLAYERS as u8)
+                .filter_map(|s| net.client_input(s).map(|ni| (s, *ni)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (slot, ni) in net_inputs {
+            let s = slot as usize;
+            if s < inputs.len() && !self.players[s].inactive {
+                let mut inp = Input::from_bits(ni.keys);
+                inp.yaw = ni.yaw;
+                inp.pitch = ni.pitch;
+                inputs[s] = inp;
+            }
         }
-        self.sim_step(dt, &input0, &input1);
+        self.sim_step(dt, &inputs);
     }
 
-    fn sim_step(&mut self, dt: f32, in0: &Input, in1: &Input) {
-        self.step_player(0, in0, dt, false);
-        if self.phase != Phase::PvpFight {
-            return;
+    fn sim_step(&mut self, dt: f32, inputs: &[Input]) {
+        for i in 0..self.players.len() {
+            // отключившиеся и выбывшие в этом раунде не симулируются
+            if self.players[i].inactive || !self.players[i].alive {
+                continue;
+            }
+            let inp = inputs.get(i).copied().unwrap_or_default();
+            self.step_player(i, &inp, dt, false);
+            if self.phase != Phase::PvpFight {
+                return;
+            }
         }
-        self.step_player(1, in1, dt, false);
         if self.phase != Phase::PvpFight {
             return;
         }
         self.update_bullets(dt);
         self.update_entities(dt);
-        self.update_player_status(0, dt);
-        self.update_player_status(1, dt);
+        for i in 0..self.players.len() {
+            if !self.players[i].inactive && self.players[i].alive {
+                self.update_player_status(i, dt);
+            }
+        }
         self.update_auras(dt);
         self.update_effects(dt);
     }
@@ -1118,8 +1255,7 @@ impl Game {
     fn update_pvp_round_end(&mut self, dt: f32) {
         self.round_end_timer -= dt;
         if self.round_end_timer <= 0.0 {
-            let winner = 1 - self.loser as usize;
-            if self.players[winner].score >= self.rounds_to_win {
+            if self.players.iter().any(|p| p.score >= self.rounds_to_win) {
                 self.phase = Phase::PvpMatchOver;
             } else {
                 // следующую карту и улучшение выбирает проигравший
@@ -1150,9 +1286,10 @@ impl Game {
     }
 
     fn update_client_picks(&mut self) {
+        let i_am_loser = self.loser == self.local_idx as u8;
         match self.phase {
             Phase::PvpMapPick => {
-                if self.loser == 1 {
+                if i_am_loser {
                     for k in 1..=self.maps.len() {
                         if is_key_pressed(key_code(k)) {
                             self.client_pick = (k - 1) as i8;
@@ -1163,7 +1300,7 @@ impl Game {
             Phase::PvpCards => {
                 // улучшение выбирает только проигравший; offset +100 отличает
                 // выбор карт от выбора арены
-                if self.loser == 1 {
+                if i_am_loser {
                     for k in 1..=5 {
                         if is_key_pressed(key_code(k)) {
                             self.client_pick = 100 + (k - 1) as i8;
@@ -1206,6 +1343,24 @@ impl Game {
         best.map(|(_, p)| p)
     }
 
+    /// Ближайший живой активный другой игрок (для N-игрокового FFA)
+    fn nearest_other_player(&self, idx: usize) -> Option<usize> {
+        if idx >= self.players.len() {
+            return None;
+        }
+        let mut best: Option<(f32, usize)> = None;
+        for (i, p) in self.players.iter().enumerate() {
+            if i == idx || !p.alive || p.inactive {
+                continue;
+            }
+            let d = (p.pos - self.players[idx].pos).length_squared();
+            if best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
     fn nearest_target_for_bullet(&self, b: &Bullet) -> Option<Vec3> {
         if b.from_player == 255 {
             return None;
@@ -1213,12 +1368,8 @@ impl Game {
         if self.role == Role::Single {
             self.nearest_enemy(b.pos)
         } else {
-            let o = 1 - b.from_player as usize;
-            if o < self.players.len() && self.players[o].alive {
-                Some(self.players[o].pos)
-            } else {
-                None
-            }
+            self.nearest_other_player(b.from_player as usize)
+                .map(|o| self.players[o].pos)
         }
     }
 
@@ -1264,12 +1415,7 @@ impl Game {
         }
 
         let toward = if self.role != Role::Single && self.players.len() > 1 {
-            let o = 1 - idx;
-            if self.players[o].alive {
-                Some(self.players[o].pos)
-            } else {
-                None
-            }
+            self.nearest_other_player(idx).map(|o| self.players[o].pos)
         } else {
             None
         };
@@ -1973,7 +2119,7 @@ impl Game {
             self.players[idx].shield_hp = 0.0;
             self.players[idx].dot_amount = 0.0;
             self.players[idx].dot_timer = 0.0;
-            let (sp, _) = self.maps[self.map_idx].spawns[idx];
+            let (sp, _) = self.maps[self.map_idx].spawn_for(idx, self.players.len());
             self.players[idx].pos = sp + Vec3::new(0.0, 0.5, 0.0);
             self.players[idx].vel = Vec3::ZERO;
             self.effects.push(Effect {
@@ -1997,10 +2143,10 @@ impl Game {
             color: RED,
         });
         if self.phase == Phase::PvpFight {
-            self.loser = idx as u8;
-            self.players[1 - idx].score += 1;
-            self.round_end_timer = 2.5;
-            self.phase = Phase::PvpRoundEnd;
+            // FFA: раунд заканчивается, когда остался один живой активный игрок
+            if self.active_alive_count() <= 1 {
+                self.finish_ffa_round(idx as u8);
+            }
         } else if self.role == Role::Single && self.phase == Phase::SpFight {
             self.phase = Phase::SpGameOver;
         }
@@ -2162,11 +2308,16 @@ impl Game {
                     self.enemies[ei].hp -= 8.0 * dt;
                 }
                 if self.role != Role::Single && self.players.len() > 1 {
-                    let o = 1 - i;
-                    if self.players[o].alive && (self.players[o].pos - pos).length() < drain_r {
-                        self.players[o].hp -= 5.0 * dt * self.players[o].max_hp / 100.0;
-                        self.players[i].hp =
-                            (self.players[i].hp + drain_pct * 50.0 * dt).min(self.players[i].max_hp);
+                    if let Some(o) = self.nearest_other_player(i) {
+                        if self.players[o].alive
+                            && !self.players[o].inactive
+                            && (self.players[o].pos - pos).length() < drain_r
+                        {
+                            self.players[o].hp -= 5.0 * dt * self.players[o].max_hp / 100.0;
+                            self.players[i].hp = (self.players[i].hp
+                                + drain_pct * 50.0 * dt)
+                                .min(self.players[i].max_hp);
+                        }
                     }
                 }
             }
@@ -2185,8 +2336,14 @@ impl Game {
             )
         };
         let has_other = self.role != Role::Single && self.players.len() > 1;
-        let other = 1 - idx;
-        let other_ok = has_other && self.players[other].alive;
+        // в FFA блок-эффекты нацелены на ближайшего живого игрока
+        let other_idx = if has_other {
+            self.nearest_other_player(idx)
+        } else {
+            None
+        };
+        let other_ok = other_idx.is_some();
+        let other = other_idx.unwrap_or(idx);
 
         if heal {
             self.players[idx].hp = (self.players[idx].hp + 15.0).min(self.players[idx].max_hp);
@@ -2326,7 +2483,8 @@ impl Game {
         b.u8(self.map_idx as u8);
         b.u32(self.round);
         b.u8(self.loser);
-        for i in 0..2 {
+        b.u8(self.players.len() as u8);
+        for i in 0..self.players.len() {
             let p = &self.players[i];
             b.vec3(p.pos);
             b.f32(p.yaw);
@@ -2391,6 +2549,7 @@ impl Game {
         let map_idx = r.u8() as usize;
         let round = r.u32();
         let loser = r.u8();
+        let count = r.u8() as usize;
         let new_phase = phase_from_code(phase);
         // сбрасываем старый выбор при переходе в фазы выбора (карты или арены)
         if (new_phase == Phase::PvpCards || new_phase == Phase::PvpMapPick)
@@ -2405,10 +2564,11 @@ impl Game {
         }
         self.round = round;
         self.loser = loser;
-        if self.players.len() != 2 {
-            self.players = vec![Player::new(Vec3::ZERO, 0.0), Player::new(Vec3::ZERO, 0.0)];
+        while self.players.len() < count {
+            self.players.push(Player::new(Vec3::ZERO, 0.0));
         }
-        for i in 0..2 {
+        self.players.truncate(count);
+        for i in 0..count {
             let pos = r.vec3();
             let yaw = r.f32();
             let pitch = r.f32();
@@ -2645,7 +2805,9 @@ impl Game {
             Phase::PvpFight => self.render_hud(),
             Phase::PvpRoundEnd => {
                 self.render_hud();
-                let winner = if self.loser == 0 { "Игрок 2 (синий)" } else { "Игрок 1 (оранжевый)" };
+                let winner_idx = (0..self.players.len()).find(|&i| {
+                    i as u8 != self.loser && self.players[i].alive && !self.players[i].inactive
+                });
                 draw_rectangle(
                     0.0,
                     screen_height() * 0.35,
@@ -2653,12 +2815,32 @@ impl Game {
                     120.0,
                     Color::new(0.0, 0.0, 0.0, 0.55),
                 );
-                self.text_center_bold(&format!("РАУНД {} ВЫИГРАЛ: {}", self.round, winner), screen_height() * 0.38, 34, GOLD);
+                match winner_idx {
+                    Some(w) => self.text_center_bold(
+                        &format!("РАУНД {} ВЫИГРАЛ: ИГРОК {}", self.round, w + 1),
+                        screen_height() * 0.38,
+                        34,
+                        self.player_color(w),
+                    ),
+                    None => self.text_center_bold(
+                        &format!("РАУНД {} ЗАВЕРШЁН", self.round),
+                        screen_height() * 0.38,
+                        34,
+                        GOLD,
+                    ),
+                }
                 self.text_center("Следующую карту и улучшение выбирает проигравший...", screen_height() * 0.38 + 50.0, 20, WHITE);
             }
             Phase::PvpMapPick => {
-                let picker = self.role == Role::Host || self.loser == 1;
-                self.render_map_pick(false, if picker { self.loser as usize + 1 } else { 0 });
+                // who: 0 — ждём проигравшего, 1 — хост выбирает, 2+ — выбираем мы
+                let who = if self.loser != self.local_idx as u8 {
+                    0
+                } else if self.role == Role::Host && self.loser == 0 {
+                    1
+                } else {
+                    self.local_idx + 1
+                };
+                self.render_map_pick(false, who);
             }
             Phase::PvpCards => self.render_pvp_cards(),
             Phase::PvpMatchOver => self.render_match_over(),
@@ -2900,26 +3082,50 @@ impl Game {
         }
 
         // PvP-информация
-        if self.role != Role::Single && self.players.len() > 1 {
-            let s0 = self.players[0].score;
-            let s1 = self.players[1].score;
+        if self.role != Role::Single && !self.players.is_empty() {
             let map_name = if self.map_idx < self.maps.len() { self.maps[self.map_idx].name } else { "?" };
             self.text_center_bold(
-                &format!("Раунд {}   Счёт {} : {}   {}", self.round, s0, s1, map_name),
+                &format!("Раунд {}   {}", self.round, map_name),
                 12.0,
                 22,
                 WHITE,
             );
-            // соперник
-            let o = 1 - self.local_idx;
-            let op = &self.players[o];
-            let obw = 200.0;
-            let obx = sw - obw - 12.0;
-            let oby = 44.0;
-            self.text("Соперник", obx, oby - 22.0, 15, LIGHTGRAY);
-            draw_rectangle(obx - 2.0, oby - 2.0, obw + 4.0, 18.0, Color::new(0.0, 0.0, 0.0, 0.6));
-            let ofrac = (op.hp / op.max_hp).clamp(0.0, 1.0);
-            draw_rectangle(obx, oby, obw * ofrac, 14.0, if op.alive { self.player_color(o) } else { DARKGRAY });
+            // таблица всех игроков (справа сверху)
+            let sx = sw - 190.0;
+            let mut sy = 44.0;
+            self.text("Игроки", sx, sy - 20.0, 15, LIGHTGRAY);
+            sy += 4.0;
+            for (i, p) in self.players.iter().enumerate() {
+                let tag = if i == self.local_idx { " ◄ вы" } else { "" };
+                let st = if p.inactive {
+                    " (off)"
+                } else if !p.alive {
+                    " ✝"
+                } else {
+                    ""
+                };
+                self.text(
+                    &format!("{}: {}{}{}", i + 1, p.score, tag, st),
+                    sx,
+                    sy,
+                    15,
+                    self.player_color(i),
+                );
+                if !p.inactive {
+                    // мини-полоса HP
+                    let bw = 54.0;
+                    let hfrac = (p.hp / p.max_hp).clamp(0.0, 1.0);
+                    draw_rectangle(sx + bw + 34.0, sy + 2.0, bw, 11.0, Color::new(0.0, 0.0, 0.0, 0.6));
+                    draw_rectangle(
+                        sx + bw + 34.0,
+                        sy + 2.0,
+                        bw * hfrac,
+                        11.0,
+                        if p.alive { self.player_color(i) } else { DARKGRAY },
+                    );
+                }
+                sy += 22.0;
+            }
         } else if self.role == Role::Single {
             self.text_center_bold(&format!("Волна {}", self.wave), 12.0, 22, WHITE);
             self.text_center(&format!("Врагов: {}", self.enemies.len()), 38.0, 16, LIGHTGRAY);
@@ -3022,7 +3228,7 @@ impl Game {
         );
         let y = sh * 0.38;
         self.text_center_bold("1 — Одиночная игра", y, 26, Color::new(0.6, 1.0, 0.6, 1.0));
-        self.text_center_bold("2 — Хост (LAN, 2 игрока)", y + 44.0, 26, Color::new(0.6, 1.0, 0.6, 1.0));
+        self.text_center_bold("2 — Хост (LAN, до 8 игроков)", y + 44.0, 26, Color::new(0.6, 1.0, 0.6, 1.0));
         self.text_center_bold("3 — Подключиться к игре", y + 88.0, 26, Color::new(0.6, 1.0, 0.6, 1.0));
         if !self.msg.is_empty() {
             self.text_center_bold(&self.msg, y + 140.0, 20, RED);
@@ -3044,15 +3250,20 @@ impl Game {
 
     fn render_host_wait(&mut self) {
         let sh = screen_height();
-        self.text_center_bold("ОЖИДАНИЕ ВТОРОГО ИГРОКА...", sh * 0.35, 36, WHITE);
+        let n = if let Some(net) = self.net.as_ref() {
+            net.client_count()
+        } else {
+            0
+        };
+        self.text_center_bold("ОЖИДАНИЕ ИГРОКОВ...", sh * 0.35, 36, WHITE);
         self.text_center(
-            &format!("Ваш IP: {}  ·  порт {}", self.lan_ip, PORT),
+            &format!("Подключено: {} / {}  ·  Ваш IP: {}  ·  порт {}", n, MAX_PLAYERS, self.lan_ip, PORT),
             sh * 0.35 + 60.0,
             22,
             Color::new(0.6, 1.0, 0.6, 1.0),
         );
         self.text_center(
-            "Второй игрок: меню → «3 — Подключиться» (игра найдётся в LAN автоматически)",
+            "Игроки: меню → «3 — Подключиться» (игра найдётся в LAN автоматически)",
             sh * 0.35 + 96.0,
             18,
             LIGHTGRAY,
@@ -3085,7 +3296,7 @@ impl Game {
         let title = if sp {
             "ВЫБОР КАРТЫ — клавиши 1–6 или клик".to_string()
         } else if who == 0 {
-            "Хост выбирает карту...".to_string()
+            format!("ИГРОК {} ВЫБИРАЕТ КАРТУ...", self.loser as usize + 1)
         } else if who == 1 {
             "ПРОИГРАВШИЙ ВЫБИРАЕТ КАРТУ — клавиши 1–6".to_string()
         } else {
@@ -3107,8 +3318,14 @@ impl Game {
             self.text_bold(&format!("{}", i + 1), r.0 + 8.0, r.1 + 6.0, 18, if highlight { GOLD } else { LIGHTGRAY });
         }
         if !sp {
+            let scores: Vec<String> = self
+                .players
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("{}: {}", i + 1, p.score))
+                .collect();
             self.text_center(
-                &format!("Счёт: {} : {}  ·  Раунд {}", self.players.first().map_or(0, |p| p.score), self.players.get(1).map_or(0, |p| p.score), self.round),
+                &format!("Счёт: {}  ·  Раунд {}", scores.join("   "), self.round),
                 sh * 0.9,
                 18,
                 LIGHTGRAY,
@@ -3189,9 +3406,18 @@ impl Game {
             34,
             self.player_color(widx),
         );
-        let s0 = self.players.first().map_or(0, |p| p.score);
-        let s1 = self.players.get(1).map_or(0, |p| p.score);
-        self.text_center(&format!("Счёт {} : {}", s0, s1), sh * 0.3 + 116.0, 24, LIGHTGRAY);
+        let scores: Vec<String> = self
+            .players
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("{}: {}", i + 1, p.score))
+            .collect();
+        self.text_center(
+            &format!("Счёт   {}", scores.join("   ")),
+            sh * 0.3 + 116.0,
+            24,
+            LIGHTGRAY,
+        );
         self.text_center("R или ESC — в меню", sh * 0.3 + 160.0, 20, LIGHTGRAY);
     }
 

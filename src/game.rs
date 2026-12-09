@@ -23,6 +23,32 @@ pub struct MapDef {
     pub spawns: [(Vec3, f32); 2],
 }
 
+impl MapDef {
+    /// Точка появления игрока `idx` (всего игроков `total`).
+    /// Для слотов 0–1 — захардкоженные спавны, остальные — по кругу
+    /// на земле, лицом к центру арены.
+    pub fn spawn_for(&self, idx: usize, total: usize) -> (Vec3, f32) {
+        if idx < self.spawns.len() {
+            return self.spawns[idx];
+        }
+        // земля — первая (самая большая) платформа
+        let ground = &self.platforms[0];
+        let top = ground.pos.y + ground.size.y * 0.5;
+        let rx = (ground.size.x * 0.5 - 2.5).max(3.0);
+        let rz = (ground.size.z * 0.5 - 2.5).max(3.0);
+        let r = rx.min(rz);
+        // угол: равномерное распределение со сдвигом, чтобы не совпадать
+        let extra = (total.saturating_sub(2)).max(1) as f32;
+        let a = (idx - 2) as f32 / extra * std::f32::consts::TAU + 0.6;
+        let x = a.sin() * r;
+        let z = -a.cos() * r;
+        let pos = Vec3::new(x, top + 0.95, z);
+        // смотреть в центр: forward = (sin yaw, 0, -cos yaw) ~ (-x, -z)
+        let yaw = (-x).atan2(z);
+        (pos, yaw)
+    }
+}
+
 fn plat(x: f32, y: f32, z: f32, sx: f32, sy: f32, sz: f32, c: Color) -> Platform {
     Platform {
         pos: Vec3::new(x, y, z),
@@ -303,6 +329,8 @@ pub struct Player {
     pub temp_hp: f32, // временные HP (Brawler)
     pub temp_hp_timer: f32,
     pub alive: bool,
+    /// отключился от матча (слот сохраняется, в раунде не участвует)
+    pub inactive: bool,
     pub score: u32,
     // --- боевые статы (прокачиваются картами) ---
     pub move_mult: f32,
@@ -402,6 +430,7 @@ impl Player {
             temp_hp: 0.0,
             temp_hp_timer: 0.0,
             alive: true,
+            inactive: false,
             score: 0,
             move_mult: 1.0,
             jump_mult: 1.0,
